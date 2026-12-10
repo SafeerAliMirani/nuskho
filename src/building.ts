@@ -2,12 +2,12 @@ import { chargesFee } from './profile'
 import { cleanName, cleanPhone, cleanAge, cleanCity, cleanSex } from './fields'
 import {
   db, uid, nextToken, nextPatientNum, findByCode, findByPhone, patientCode, closeVisit, markRefunded, owedRefund,
-  daySummary, todaysVisits, markTestsPaid, doctorDrugs, lastVisit,
+  daySummary, todaysVisits, markTestsPaid, doctorDrugs, lastVisit, correctPatient,
 } from './db'
 import { formulary } from './data/formulary'
 import { dictionary } from './data/dictionary'
 import { linesReady, freezeLines, slipDataFor, drugFromShelf, slipDoctorMissing, printedStamp, vitalsBlocker , docFor} from './rx'
-import { whoFor, correct, refusal, cleanPatch, printedCount, type PatientPatch } from './patient'
+import { whoFor, cleanPatch, printedCount, type PatientPatch } from './patient'
 import { dxList, dxText, dxPatch } from './dx'
 import { checkRolePin, can, ROLE_NAME, type Role } from './roles'
 import { activeDoctors, isSitting, setSitting, multiRoom, doctorById, visitDoctorId } from './doctors'
@@ -19,6 +19,7 @@ import { storeKind, storeSeesTheDay, type Store } from './store'
 import { chargesFor, chargeTotal } from './testfees'
 import { staffRoles } from './staff'
 import { INSTANT } from './data/vitals'
+import { hostSosReason, hostTests, hostAdvice, knownVital } from './wirepure'
 import type { FeeState, VisitStatus, RxLine, Form, Route } from './types'
 
 /**
@@ -466,6 +467,10 @@ function startMirror(): void {
 }
 
 function ask(m: Record<string, unknown>, timeoutMs = 8000): Promise<Msg> {
+  // Nothing leaves this phone addressed to nobody. Until the clinic machine
+  // has been heard there is no one to ask, and a sign-in sent anyway would be
+  // a PIN on the wire with no recipient.
+  if (!hostId) return Promise.resolve({ t: 'done', ok: false, why: 'The clinic machine did not answer. Is it on?' })
   const req = ++reqN
   return new Promise(res => {
     pending.set(req, res)
@@ -492,7 +497,7 @@ export async function mirrorAuth(role: Role, pin: string, doctorId?: string): Pr
 }
 
 export function mirrorSignOut(): void {
-  if (sid) send({ t: 'bye', to: hostId, sid })
+  if (sid && hostId) send({ t: 'bye', to: hostId, sid })
   sid = ''; lastAuth = null
   try { sessionStorage.removeItem('nuskho.mirrorSid') } catch { /* ignore */ }
 }
@@ -625,10 +630,34 @@ function shapeFor(role: Role, s: WireState): WireState {
    */
   const shopOnly = dispense && !can('queue', role)
   const cut = shopOnly && !storeSeesTheDay()
+  /**
+   * THE CLINIC'S OWN COUNTER GETS THE SLIPS, NOT THE WAITING ROOM.
+   *
+   * Its screen lists printed slips that have medicines on them and nothing
+   * else (MOurCounter in Mirror.tsx), yet every token of the evening was being
+   * sent to it, including patients who were only waiting or who left without a
+   * prescription. It now receives the rows it draws. It never draws a fee
+   * either, so the rooms reach it, and the rented shop, with the fee blank.
+   */
+  const counterOnly = shopOnly && !money
+  /**
+   * FIGURES ONLY MEANS NO NAMES.
+   *
+   * The clinic admin's phone says "Figures only" and draws counts and money by
+   * room (MOps). It needs each row's room, fee and printed stamp to add those
+   * up. It never draws who the patient is, so who the patient is does not
+   * leave this machine. A doctor who owns the building holds the queue as
+   * well, and his rows are untouched.
+   */
+  const figuresOnly = ops && !can('queue', role)
   return {
     ...s,
-    visits: cut ? [] : s.visits.map(v => ({
+    doctors: counterOnly ? s.doctors.map(d => ({ ...d, fee: 0 })) : s.doctors,
+    visits: cut ? [] : s.visits
+      .filter(v => !counterOnly || (!!v.printedAt && v.linesN > 0))
+      .map(v => ({
       ...v,
+      ...(figuresOnly ? { name: '', code: '' } : {}),
       fee: dispense && !money ? undefined
         : v.fee ? { ...v.fee, refundNote: money ? v.fee.refundNote : undefined } : undefined,
       hasVitals: history ? v.hasVitals : false,
@@ -837,17 +866,32 @@ async function applyIntent(
     // the wire would crash the slip renderer and make PRINT fail for ever.
     const raw = (p.vitals && typeof p.vitals === 'object' && !Array.isArray(p.vitals))
       ? p.vitals as Record<string, unknown> : {}
-    const merged: Record<string, string> = { ...(v.vitals ?? {}) }
-    let n = 0
-    for (const [k, val] of Object.entries(raw)) {
-      if (++n > 12) break
-      const key = String(k).slice(0, 16)
-      const s = typeof val === 'string' ? val.slice(0, 24).trim() : ''
-      if (s) merged[key] = s
-      else delete merged[key]
-    }
-    await db.visits.update(vid, { vitals: merged })
-    return { ok: true }
+    // Read and written in one transaction, from the LIVE row: the copy read
+    // at the top of this function may be older than a reading the desk or the
+    // doctor typed at the clinic machine a moment ago, and writing the whole
+    // map back from it would erase theirs.
+    return db.transaction('rw', db.visits, async () => {
+      const live = await db.visits.get(vid)
+      if (!live) return { ok: false, why: 'That token is gone.' }
+      // Never after print: the paper is out of the door with the readings it
+      // had. And only while the token is waiting, which is the only time the
+      // desk or a phone offers the boxes at all.
+      if (live.printedAt) return { ok: false, why: 'That slip is printed.' }
+      if (live.status !== 'waiting') return { ok: false, why: 'That token is not waiting any more.' }
+      const merged: Record<string, string> = { ...(live.vitals ?? {}) }
+      let n = 0
+      for (const [k, val] of Object.entries(raw)) {
+        if (++n > 12) break
+        const key = String(k).slice(0, 16)
+        // only a reading this app defines, see data/vitals.ts
+        if (!knownVital(key)) continue
+        const s = typeof val === 'string' ? val.slice(0, 24).trim() : ''
+        if (s) merged[key] = s
+        else delete merged[key]
+      }
+      await db.visits.update(vid, { vitals: merged })
+      return { ok: true }
+    })
   }
   /* CORRECTING A PATIENT FROM A PHONE AT THE DOOR.
      The phone sends a token, never a patient id: a mirror is not allowed to
@@ -871,8 +915,6 @@ async function applyIntent(
   }
   if (kind === 'fixPatient') {
     if (!v) return { ok: false, why: 'That token is gone.' }
-    const live = await db.patients.get(v.patientId)
-    if (!live) return { ok: false, why: 'That patient is no longer in the records.' }
     // clipped before the rules see them, like every other wire value
     const patch: PatientPatch = cleanPatch({
       name: p.name === undefined ? undefined : String(p.name),
@@ -881,12 +923,11 @@ async function applyIntent(
       phone: p.phone === undefined ? undefined : String(p.phone),
       city: p.city === undefined ? undefined : String(p.city),
     })
-    const no = refusal(live, patch)
+    // The desk's own function: it re-reads the patient inside a transaction,
+    // applies the same rules and writes once, so a correction from a phone and
+    // one typed at the clinic machine cannot overwrite each other.
+    const no = await correctPatient(v.patientId, patch, ROLE_NAME[sit?.role ?? 'counter'] ?? 'a phone')
     if (no) return { ok: false, why: no }
-    const r = correct(live, patch, ROLE_NAME[sit?.role ?? 'counter'] ?? 'a phone')
-    if (!r) return { ok: false, why: 'Nothing was changed.' }
-    const { name, age, sex, phone, city, corrections } = r.next
-    await db.patients.update(live.id, { name, age, sex, phone, city, corrections })
     return { ok: true }
   }
   if (kind === 'markTestsPaid') {
@@ -913,23 +954,35 @@ async function applyIntent(
       await db.visits.update(vid, { dispensedAt: undefined })
       return { ok: true }
     }
+    // A tick writes the whole line list back, so it starts from the LIVE one,
+    // inside a transaction, exactly as the clinic's own counter screen does
+    // (Pharmacy.tsx). The doctor may amend a printed slip at the clinic
+    // machine, and a list rebuilt from an older copy would undo his amendment.
     if (kind === 'giveAll') {
-      const lines = v.lines.map(l => l.given !== undefined ? l : { ...l, given: course(l).n })
-      await db.visits.update(vid, { lines, dispensedAt: Date.now() })
-      return { ok: true }
+      return db.transaction('rw', db.visits, async () => {
+        const live = await db.visits.get(vid)
+        if (!live || !live.printedAt) return { ok: false, why: 'Only a printed slip can be given.' }
+        const lines = live.lines.map(l => l.given !== undefined ? l : { ...l, given: course(l).n })
+        await db.visits.update(vid, { lines, dispensedAt: Date.now() })
+        return { ok: true }
+      })
     }
-    const i = +(p.index ?? -1)
-    if (!(i >= 0 && i < v.lines.length)) return { ok: false, why: 'No such line.' }
-    const given = p.given === null || p.given === undefined ? undefined
-      : Math.max(0, Math.min(course(v.lines[i]).n || 9999, +(p.given as number) || 0))
-    const lines: typeof v.lines = v.lines.map((l, k) => {
-      if (k !== i) return l
-      const { given: _g, ...rest } = l
-      return given === undefined ? rest : { ...rest, given }
+    return db.transaction('rw', db.visits, async () => {
+      const live = await db.visits.get(vid)
+      if (!live || !live.printedAt) return { ok: false, why: 'Only a printed slip can be given.' }
+      const i = +(p.index ?? -1)
+      if (!(i >= 0 && i < live.lines.length)) return { ok: false, why: 'No such line.' }
+      const given = p.given === null || p.given === undefined ? undefined
+        : Math.max(0, Math.min(course(live.lines[i]).n || 9999, +(p.given as number) || 0))
+      const lines: typeof live.lines = live.lines.map((l, k) => {
+        if (k !== i) return l
+        const { given: _g, ...rest } = l
+        return given === undefined ? rest : { ...rest, given }
+      })
+      const all = lines.every(l => l.given !== undefined)
+      await db.visits.update(vid, { lines, dispensedAt: all ? (live.dispensedAt ?? Date.now()) : undefined })
+      return { ok: true }
     })
-    const all = lines.every(l => l.given !== undefined)
-    await db.visits.update(vid, { lines, dispensedAt: all ? (v.dispensedAt ?? Date.now()) : undefined })
-    return { ok: true }
   }
   if (kind === 'setSitting') {
     // the same rule addPatient applies to a room: it has to be one this
@@ -1051,7 +1104,13 @@ async function applyIntent(
       if (rl.sos === true) {
         line.sos = true
         const sr = (rl.sosReason && typeof rl.sosReason === 'object') ? rl.sosReason as Record<string, unknown> : null
-        if (sr) line.sosReason = { en: clip(sr.en, 60), sd: clip(sr.sd, 80) }
+        // THE REASON IS LOOKED UP HERE, NEVER TAKEN FROM THE PHONE. The wire
+        // says which reason by its English; the Sindhi that is frozen and
+        // printed is this machine's own reviewed wording. A reason this
+        // machine does not have is left off, and the line then refuses to
+        // print until one is picked, the same as a line with no reason.
+        const reason = sr ? hostSosReason(sr.en) : undefined
+        if (reason) line.sosReason = reason
         const sup = Math.round(Number(rl.supply) || 0)
         if (sup > 0) line.supply = Math.min(1000, sup)
         // a cap of 0 a day is not a cap, it is a typo
@@ -1062,18 +1121,32 @@ async function applyIntent(
     }
     const list = (x: unknown, n: number, len: number) =>
       Array.isArray(x) ? x.slice(0, n).map(t => clip(t, len)).filter(Boolean) : []
-    await db.visits.update(vid, {
-      lines,
-      /* The phone sends a list; cleanDx trims it, de-duplicates it and caps
-         it at MAX_DX, and dxPatch clears the old single field in the same
-         write so the two can never disagree. A wire value is a wire value,
-         so it goes through the same cleaner the room uses. */
-      ...dxPatch(list(p.diagnoses, 8, 60)),
-      tests: list(p.tests, 12, 60),
-      advice: list(p.advice, 8, 120),
-      nextVisit: clip(p.nextVisit, 60) || undefined,
+    // The medicine list was loaded above, before this opens: a transaction
+    // over visits dies if anything outside visits is awaited inside it. The
+    // row is read again here because the print may have landed while that
+    // list was loading, and a printed slip must not have its lines rewritten.
+    return db.transaction('rw', db.visits, async () => {
+      const live = await db.visits.get(vid)
+      if (!live || !mineToo(live)) return { ok: false, why: 'That patient is another room\u2019s.' }
+      if (live.printedAt) return { ok: false, why: 'Printed already. Amend it at the clinic machine.' }
+      await db.visits.update(vid, {
+        lines,
+        /* The phone sends a list; cleanDx trims it, de-duplicates it and caps
+           it at MAX_DX, and dxPatch clears the old single field in the same
+           write so the two can never disagree. A wire value is a wire value,
+           so it goes through the same cleaner the room uses. */
+        ...dxPatch(list(p.diagnoses, 8, 60)),
+        /* TESTS AND ADVICE CARRY SINDHI, SO THEY ARE MATCHED, NOT CLIPPED.
+           Each is kept only if it is, whole string for whole string, what
+           this machine would have built from its own reviewed lists. A phone
+           on an old cached build cannot put last month's wording on tonight's
+           paper. See wirepure.ts. */
+        tests: hostTests(p.tests),
+        advice: hostAdvice(p.advice),
+        nextVisit: clip(p.nextVisit, 60) || undefined,
+      })
+      return { ok: true }
     })
-    return { ok: true }
   }
 
   /* One reading, removed. Never set, never merged: the only thing this can do
@@ -1081,13 +1154,19 @@ async function applyIntent(
      needs and the one that cannot invent a measurement. */
   if (kind === 'clearVital') {
     if (!v || !mineToo(v)) return { ok: false, why: 'That patient is another room\u2019s.' }
-    if (v.printedAt) return { ok: false, why: 'That slip is printed.' }
     const key = clip(p.key, 16)
-    const vs = { ...(v.vitals ?? {}) }
-    if (!(key in vs)) return { ok: false, why: 'That box is already empty.' }
-    delete vs[key]
-    await db.visits.update(vid, { vitals: vs })
-    return { ok: true }
+    // from the live row, in one transaction: the compounder may be adding
+    // another reading to this same visit from the door at this moment
+    return db.transaction('rw', db.visits, async () => {
+      const live = await db.visits.get(vid)
+      if (!live || !mineToo(live)) return { ok: false, why: 'That patient is another room\u2019s.' }
+      if (live.printedAt) return { ok: false, why: 'That slip is printed.' }
+      const vs = { ...(live.vitals ?? {}) }
+      if (!(key in vs)) return { ok: false, why: 'That box is already empty.' }
+      delete vs[key]
+      await db.visits.update(vid, { vitals: vs })
+      return { ok: true }
+    })
   }
   /* THE CARE LINE: what this patient reacts to, and whether she is pregnant.
      The app attaches no rule to either — see clinical-decisions-needed.md — it
@@ -1109,29 +1188,45 @@ async function applyIntent(
     if (!pt) return { ok: false, why: 'That token is gone.' }
     const ds = await doctorDrugs(formulary)
     const dmap = Object.fromEntries(ds.map(d => [d.id, d]))
-    // Same paper again: nothing re-stamped, no second chime, and the stored
-    // snapshots carry the words, so a medicine renamed since still prints as
-    // it printed the first time.
-    if (v.printedAt) return { ok: true, slip: slipDataFor(v, pt, dmap), again: true }
-    if (!v.lines.length) return { ok: false, why: 'Nothing is prescribed yet.' }
-    const noDoctor = slipDoctorMissing(v)
-    if (noDoctor) return { ok: false, why: noDoctor }
-    const badVital = vitalsBlocker(v)
-    if (badVital) return { ok: false, why: badVital }
-    const ready = linesReady(v.lines, dmap)
-    if (ready.bad >= 0) return { ok: false, why: 'Line ' + (ready.bad + 1) + ' has no dose yet.' }
-    if (ready.nameless >= 0) {
-      return { ok: false, why: 'Line ' + (ready.nameless + 1) + ' has no medicine name. Take it off and pick it again.' }
+    // The patient and the medicine list are loaded above, before this opens:
+    // a transaction over visits dies if another table is awaited inside it.
+    // Everything from here is judged and frozen from the LIVE row, because
+    // the copy read at the top may be older than the last line the doctor's
+    // own save wrote, and a slip frozen from it would print without it.
+    const out = await db.transaction('rw', db.visits, async () => {
+      const live = await db.visits.get(vid)
+      if (!live || !mineToo(live)) return { ok: false, why: 'That patient is another room\u2019s.' }
+      // Same paper again: nothing re-stamped, no second chime, and the stored
+      // snapshots carry the words, so a medicine renamed since still prints as
+      // it printed the first time.
+      if (live.printedAt) return { ok: true, slip: slipDataFor(live, pt, dmap), again: true }
+      if (!live.lines.length) return { ok: false, why: 'Nothing is prescribed yet.' }
+      const noDoctor = slipDoctorMissing(live)
+      if (noDoctor) return { ok: false, why: noDoctor }
+      const badVital = vitalsBlocker(live)
+      if (badVital) return { ok: false, why: badVital }
+      const ready = linesReady(live.lines, dmap)
+      if (ready.bad >= 0) return { ok: false, why: 'Line ' + (ready.bad + 1) + ' has no dose yet.' }
+      if (ready.nameless >= 0) {
+        return { ok: false, why: 'Line ' + (ready.nameless + 1) + ' has no medicine name. Take it off and pick it again.' }
+      }
+      // freeze and stamp in one write, so no reload can ever see a printed
+      // visit whose lines are not frozen
+      const lines = freezeLines(live.lines, dmap)
+      // the patient is frozen with them: the desk may correct a spelling
+      // tomorrow, and the paper this phone is about to print may not change
+      const stamp = printedStamp(lines, whoFor(pt), docFor(live))
+      await db.visits.update(vid, stamp)
+      return { ok: true, slip: slipDataFor({ ...live, ...stamp }, pt, dmap), fresh: live.token }
+    })
+    // the chime waits for the write to be real, and rings once: a second
+    // print of the same paper answers `again` above and never reaches here
+    if ('fresh' in out) {
+      const { fresh, ...rest } = out
+      signal({ kind: 'printed', token: fresh as number })
+      return rest
     }
-    // freeze and stamp in one write, so no reload can ever see a printed
-    // visit whose lines are not frozen
-    const lines = freezeLines(v.lines, dmap)
-    // the patient is frozen with them: the desk may correct a spelling
-    // tomorrow, and the paper this phone is about to print may not change
-    const stamp = printedStamp(lines, whoFor(pt), docFor(v))
-    await db.visits.update(vid, stamp)
-    signal({ kind: 'printed', token: v.token })
-    return { ok: true, slip: slipDataFor({ ...v, ...stamp }, pt, dmap) }
+    return out
   }
 
   return { ok: false, why: 'Unknown ask.' }
@@ -1200,7 +1295,11 @@ function startHost(): void {
 
     if (m.t === 'auth') {
       const role = m.role as Role
-      if (!MIRROR_ROLES.includes(role)) {
+      // A job this building has not switched on has no door on any phone, so
+      // it has no sign-in either. The list is the same one the heartbeat
+      // sends for the door's buttons, so a role offered is exactly a role
+      // admitted. The doctor is always in it, see staffRoles.
+      if (!MIRROR_ROLES.includes(role) || !staffRoles().includes(role)) {
         send({ t: 'authno', to: m.from, req: m.req, why: 'That role signs in at the clinic machine itself.' })
         return
       }
@@ -1225,12 +1324,18 @@ function startHost(): void {
          a run of wrong PINs from anyone at all, everybody waits a few seconds.
          A member of staff mistypes twice and never notices; a machine trying
          ten thousand numbers is slowed to a crawl it cannot reconnect out of. */
-      const gate = knock('pin:' + String(m.from ?? '?'), 5, 30_000) ?? knock('pin:door', 12, 5_000)
+      /* BOTH ARE COUNTED PER ROLE BEING GUESSED. A right answer used to wipe
+         the slate for the whole door, so anyone who knew the pharmacy PIN
+         could type it between guesses at the doctor's and never be slowed.
+         Knowing one number now buys nothing against another. */
+      const mineKey = 'pin:' + String(m.from ?? '?') + ':' + role
+      const doorKey = 'pin:door:' + role
+      const gate = knock(mineKey, 5, 30_000) ?? knock(doorKey, 12, 5_000)
       if (gate) { send({ t: 'authno', to: m.from, req: m.req, why: gate }); return }
       const ok = await checkRolePin(role, String(m.pin ?? ''))
       if (!ok) { send({ t: 'authno', to: m.from, req: m.req, why: 'That is not right. Try again.' }); return }
-      knockClear('pin:' + String(m.from ?? '?'))
-      knockClear('pin:door')
+      knockClear(mineKey)
+      knockClear(doorKey)
       const sid2 = newSid()
       sittings.set(sid2, { role, fromId: m.from!, at: Date.now(), doctorId })
       send({ t: 'authok', to: m.from, req: m.req, sid: sid2, role, doctorId })

@@ -3758,7 +3758,15 @@ var server = (0, import_node_http.createServer)((req, res) => {
     res.end("not found");
   }
 });
-var wss = new import_websocket_server.default({ server, path: "/bus" });
+// Only the app this program served may open the wire. A browser always sends
+// Origin; no Origin at all is a program on the building's own trusted network.
+var sameOrigin = (info) => {
+  const origin = info.origin;
+  if (origin === void 0 || origin === null || origin === "") return true;
+  const host = String(info.req.headers.host || "");
+  return String(origin).toLowerCase() === ("http://" + host).toLowerCase();
+};
+var wss = new import_websocket_server.default({ server, path: "/bus", verifyClient: sameOrigin });
 var nextId = 1;
 var socks = /* @__PURE__ */ new Map();
 wss.on("connection", (ws) => {
@@ -3775,9 +3783,11 @@ wss.on("connection", (ws) => {
     if (!m || typeof m !== "object") return;
     m.from = id;
     const out = JSON.stringify(m);
-    if (m.to && socks.has(m.to)) {
+    // Addressed means addressed: a message that names a recipient goes to
+    // that one socket or to nobody. Only a message with no `to` is broadcast.
+    if ("to" in m) {
       const s = socks.get(m.to);
-      if (s.readyState === 1) s.send(out);
+      if (s && s.readyState === 1) s.send(out);
       return;
     }
     for (const [k, s] of socks) {

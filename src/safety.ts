@@ -63,10 +63,31 @@ export function highWater(): number {
   try { return +(localStorage.getItem(HWM) ?? 0) } catch { return 0 }
 }
 
-/** After a restore, never re-enter numbers that may already be on paper. */
-export function bumpHighWaterPastRestore(seen: number): void {
-  const SAFETY = 50
-  const to = Math.max(highWater(), seen) + SAFETY
+/**
+ * HOW FAR TO JUMP PAST THE FILE'S HIGHEST NUMBER.
+ *
+ * A flat 50 assumed the file was made minutes ago. The restore that matters is
+ * the other one: the machine died, and the newest pen-drive file is days old.
+ * Every number issued since that file is on a slip in a family's hand and in
+ * no record anywhere, so the new machine must start above all of them, or a
+ * returning patient's number opens a stranger's history and allergy line.
+ *
+ * So the jump grows with the age of the file: 300 a day, which is twice the
+ * busiest evening this app is built for. It is capped, because a damaged date
+ * in the file must not burn the number space, and a file with no date or a
+ * date in the future says nothing about its age and takes a flat 1000.
+ * A gap in the numbering costs nothing.
+ */
+export function restoreJump(fileAt: unknown, now = Date.now()): number {
+  if (typeof fileAt !== 'number' || !Number.isFinite(fileAt) || fileAt <= 0 || fileAt > now) return 1000
+  const days = Math.ceil((now - fileAt) / 86400000)
+  return Math.min(20000, Math.max(50, 300 * days))
+}
+
+/** After a restore, never re-enter numbers that may already be on paper.
+ *  `fileAt` is when the file was made: see restoreJump. */
+export function bumpHighWaterPastRestore(seen: number, fileAt?: unknown): void {
+  const to = Math.max(highWater(), seen) + restoreJump(fileAt)
   try { localStorage.setItem(HWM, String(to)) } catch { /* ignore */ }
 }
 
@@ -144,10 +165,12 @@ export async function snapshotDaily(): Promise<boolean> {
     if (last > Date.now()) { localStorage.setItem(SNAP_KEY, '0'); last = 0 }
     if (Date.now() - last < DAY) return false
     const blob = JSON.stringify(await makeBackup('full'))
-    await db.table('snapshots').put({ at: Date.now(), blob })
-    const all = await db.table('snapshots').orderBy('at').toArray()
-    for (const s of all.slice(0, Math.max(0, all.length - 3))) {
-      await db.table('snapshots').delete(s.at)
+    const at = Date.now()
+    await db.table('snapshots').put({ at, blob })
+    // keys only: each row carries the whole clinic, and choosing needs no blob
+    const ats = (await db.table('snapshots').orderBy('at').primaryKeys()) as number[]
+    for (const gone of snapshotsToPrune(ats, at, Date.now())) {
+      await db.table('snapshots').delete(gone)
     }
     localStorage.setItem(SNAP_KEY, String(Date.now()))
     try { localStorage.removeItem(SNAP_FAIL_KEY) } catch { /* ignore */ }
@@ -163,6 +186,25 @@ export async function snapshotDaily(): Promise<boolean> {
 }
 
 const SNAP_FAIL_KEY = 'nk-snap-fail'
+
+/**
+ * WHICH SNAPSHOTS GO, AND NEVER THE ONE JUST TAKEN.
+ *
+ * Pruning deleted the lowest `at` beyond three. On a PC whose clock has fallen
+ * back to some old year (a dead battery), the copy just written has the lowest
+ * `at` of all, so it was deleted the moment it was made while the app recorded
+ * a success. The copy just written is therefore never a candidate. Rows dated
+ * more than a day ahead of this machine's clock cannot be placed in order at
+ * all, so they are the first to go when there are too many, and after them
+ * the oldest.
+ */
+export function snapshotsToPrune(ats: number[], justWritten: number, now: number, keep = 3): number[] {
+  const others = ats.filter(a => a !== justWritten)
+  const over = Math.max(0, others.length + 1 - keep)
+  const ahead = others.filter(a => a > now + 86400000).sort((a, b) => a - b)
+  const rest = others.filter(a => a <= now + 86400000).sort((a, b) => a - b)
+  return [...ahead, ...rest].slice(0, over)
+}
 
 /**
  * Has the nightly snapshot been failing? Null when the last attempt worked,

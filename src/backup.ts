@@ -4,6 +4,7 @@ import { doctorsBlob, restoreDoctorsBlob } from './doctors'
 import { paper, setPaper, type Paper } from './paper'
 import { bumpHighWaterPastRestore, noteExported, noteToken, CLINIC_DAY_SHIFT } from './safety'
 import { isDemo } from './version'
+import { doseSdFor } from './data/forms'
 import type { Drug, Patient, Visit, RxSet } from './types'
 
 /**
@@ -47,17 +48,29 @@ export type SetupFile = {
 }
 
 export async function makeBackup(kind: 'setup' | 'full'): Promise<SetupFile> {
+  /* ONE MOMENT, NOT FOUR.
+     The tables were read with separate awaits. A patient added from a phone
+     between two of them put a visit in the file whose patient was not in it,
+     and restore then writes a prescription with nobody behind it. One
+     read-only transaction sees every table as it stood at the same instant. */
+  const full = kind === 'full'
+  const t = await db.transaction('r', db.drugs, db.patients, db.visits, db.sets, async () => ({
+    drugs: await db.drugs.toArray(),
+    patients: full ? await db.patients.toArray() : undefined,
+    visits: full ? await db.visits.toArray() : undefined,
+    sets: full ? await db.sets.toArray() : undefined,
+  }))
   const out: SetupFile = {
     magic: MAGIC, version: VERSION, kind, at: Date.now(),
     profile: profile(), paper: paper(),
-    drugs: await db.drugs.toArray(),
+    drugs: t.drugs,
     admin: adminBlob(),
     doctors: doctorsBlob(),
   }
-  if (kind === 'full') {
-    out.patients = await db.patients.toArray()
-    out.visits = await db.visits.toArray()
-    out.sets = await db.sets.toArray()
+  if (full) {
+    out.patients = t.patients
+    out.visits = t.visits
+    out.sets = t.sets
   }
   return out
 }
@@ -225,6 +238,31 @@ export type RestoreReport = {
   /** patients left out because their printed number already belongs to
    *  someone else on this machine */
   numberClashes?: number
+  /** medicines whose Sindhi name arrived marked as read by another clinic and
+   *  was sent back to this clinic's "Sindhi names to read" list */
+  sindhiToRead?: number
+}
+
+/**
+ * WHOSE READING COUNTS.
+ *
+ * `sdReviewed` means a person in THIS clinic read the Sindhi name. A file from
+ * another clinic carries that clinic's tick, and writing it in as it came put
+ * Sindhi on this clinic's slips that nobody here had ever seen. So the tick
+ * survives a restore only when the file is this clinic's own: the first-run
+ * import that takes the file's identity as its own, or a file whose
+ * registration number and doctor name are the ones already on this machine.
+ * A file with no registration number proves nothing about whose it is.
+ */
+export function keepReviewed(
+  file: { reg?: unknown; doctorEn?: unknown } | null | undefined,
+  local: { reg?: unknown; doctorEn?: unknown } | null | undefined,
+  takeIdentity: boolean,
+): boolean {
+  if (takeIdentity) return true
+  const fold = (x: unknown) => (typeof x === 'string' ? x : '').trim().toLowerCase()
+  const reg = fold(file?.reg)
+  return reg !== '' && reg === fold(local?.reg) && fold(file?.doctorEn) === fold(local?.doctorEn)
 }
 
 export function readBackup(text: string): SetupFile {
@@ -282,8 +320,14 @@ export function readBackup(text: string): SetupFile {
  * exactly as it is. Restoring the same file twice must not double the list, and
  * must never overwrite something this clinic has since corrected.
  */
-export async function restore(f: SetupFile, takeIdentity = false): Promise<RestoreReport> {
+export async function restore(f: SetupFile, takeIdentity = false, ownCopy = false): Promise<RestoreReport> {
   const rep: RestoreReport = { kind: f.kind, drugs: 0, patients: 0, visits: 0, skipped: 0 }
+  // Asked before identity moves below, so it compares the file with what this
+  // machine was, not with what the file is about to make it.
+  // ownCopy: the nightly copy this very machine made of itself. It never left
+  // the building, so its ticks are this clinic's own whatever the profile says.
+  const sameClinic = keepReviewed(f.profile, profile(), takeIdentity || ownCopy)
+  let toRead = 0
 
   /**
    * WHOSE NAME IS ON THE PRESCRIPTION.
@@ -334,9 +378,19 @@ export async function restore(f: SetupFile, takeIdentity = false): Promise<Resto
     const kept = have.get(k)
     if (kept) { rep.skipped++; if (kept !== d.id) remap.set(d.id, kept); continue }
     have.set(k, d.id)
-    await db.drugs.put(d)
+    /* ANOTHER CLINIC'S "READ AND APPROVED" IS NOT THIS CLINIC'S.
+       See keepReviewed. A name that loses its tick goes to the "Sindhi names
+       to read" list and prints English until somebody here reads it. The dose
+       word is set the way every in-app writer sets it, from the reviewed word
+       for the form, so a file cannot carry in a unit word nobody read either.
+       Restored VISITS are not touched: their frozen lines are a record of what
+       was printed, and that must keep saying what the paper says. */
+    const strip = d.sdReviewed === true && !sameClinic
+    if (strip && (d.sd ?? '') !== '') toRead++
+    await db.drugs.put({ ...d, ...(strip ? { sdReviewed: false } : {}), unitSd: doseSdFor(d.form) })
     rep.drugs++
   }
+  rep.sindhiToRead = toRead
 
   /* ONE NUMBER, ONE PERSON, EVEN ACROSS A RESTORE.
      The dedupe was by id alone. A file from another install, or from before
@@ -355,7 +409,7 @@ export async function restore(f: SetupFile, takeIdentity = false): Promise<Resto
      person's number. A gap in the numbering costs nothing; this costs the
      worst thing in the app. */
   const top = Math.max(0, ...(f.patients ?? []).map(p => p.num || 0))
-  if (top) bumpHighWaterPastRestore(top)
+  if (top) bumpHighWaterPastRestore(top, f.at)
   let clashes = 0
   /* A PATIENT WHO IS NOT RESTORED HAS NO VISITS TO RESTORE.
      The visit loop below wrote every visit in the file, including the visits

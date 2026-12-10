@@ -27,7 +27,7 @@ import { warmPlan, planSheets } from '../print/paginate'
 import { notePrinted, printerLikelyCold } from '../safety'
 import { whyItFailed } from '../fail'
 import { sameMolecule } from '../data/who'
-import { lineIsEmpty, linesReady, freezeLines, slipDataFor, drugFromShelf, slipDoctorMissing, printedStamp, vitalsBlocker, snapFor , docFor} from '../rx'
+import { lineIsEmpty, linesReady, freezeLines, slipDataFor, drugFromShelf, slipDoctorMissing, printedStamp, vitalsBlocker, snapFor , docFor, amendCopy} from '../rx'
 import { courseCheck } from '../course'
 import { isChild } from '../data/vitals'
 import type { Visit, Patient, RxLine, Drug, RxSet } from '../types'
@@ -287,16 +287,30 @@ export default function Compose({ visitId, onDone, onBack }: {
    * anonymous "something went wrong" band on top of the sentence written here.
    * One clear message beats two. The callers that must not carry on regardless,
    * printing above all, read the answer.
+   *
+   * TWO REFUSALS ARE THIS SCREEN'S OWN, NOT THE DISK'S. A row that is gone used
+   * to return quietly and report success, so the print went ahead for a visit
+   * with no record. And nothing here looked at `printedAt`: this screen learns
+   * that the phone has printed only when it next reloads, and a dose tapped in
+   * that gap wrote fresh lines with no snapshot over the frozen ones. Both now
+   * refuse, in their own words, because the general sentence for a failed
+   * write ends "press it once more" and that is wrong advice for either.
    */
   async function apply(fn: (v: Visit) => Visit): Promise<boolean> {
     const before = cur.current!
     const next = fn(before)
     cur.current = next
     setVisit(next)
+    // an object, so the compiler follows a value set inside the transaction
+    const refused: { why: '' | 'gone' | 'printed' } = { why: '' }
     try {
       await db.transaction('rw', db.visits, async () => {
         const live = await db.visits.get(next.id)
-        if (!live) return
+        if (!live) { refused.why = 'gone'; throw new Error('This visit was removed on another screen.') }
+        if (live.printedAt) {
+          refused.why = 'printed'
+          throw new Error('This prescription has already been printed. Amend it on a new slip.')
+        }
         const patch: Partial<Visit> = {}
         for (const k of MINE) (patch as Record<string, unknown>)[k] = (next as unknown as Record<string, unknown>)[k]
         await db.visits.update(next.id, patch)
@@ -312,7 +326,16 @@ export default function Compose({ visitId, onDone, onBack }: {
       // looking at and what would print are the same thing again
       cur.current = before
       setVisit(before)
-      setSaveErr(whyItFailed(e, 'That change was not saved'))
+      if (refused.why === 'printed') {
+        // Not back to `before`, which is the unprinted draft: back to the row
+        // as it now stands, so the screen locks and offers Amend.
+        await reload().catch(() => { /* the six second tick reads it again */ })
+        setSaveErr('This prescription has already been printed. Amend it on a new slip.')
+      } else if (refused.why === 'gone') {
+        setSaveErr('This visit was removed on another screen. Go back to the queue.')
+      } else {
+        setSaveErr(whyItFailed(e, 'That change was not saved'))
+      }
       return false
     }
   }
@@ -514,8 +537,8 @@ export default function Compose({ visitId, onDone, onBack }: {
    * the same thing as `pt`. See print(): this parameter exists because the
    * care line writes to storage and this component's copy cannot see it.
    */
-  function slipData(at?: Patient) {
-    return slipDataFor(cur.current!, at ?? pt!, drugs)
+  function slipData(at?: Patient, v: Visit = cur.current!) {
+    return slipDataFor(v, at ?? pt!, drugs)
   }
 
   /**
@@ -584,14 +607,31 @@ export default function Compose({ visitId, onDone, onBack }: {
       // refused, the patient would walk out holding a prescription this clinic
       // has no record of, and apply() has already put the reason on the screen.
       if (!(await freeze())) return
-      await printSlip(slipData(now ?? undefined))
+      /* THE PAPER IS BUILT FROM THE STAMP, NOT BESIDE IT.
+         The slip used to be assembled from the live patient and doctor, and
+         the stamp worked out afterwards from whatever they were by then. A
+         print takes seconds, the desk can correct a name inside them, and the
+         record then swore to a slip that never came out of the printer. So who
+         it is for and whose name heads it are decided once, here, the paper is
+         drawn from exactly those (the stamp laid over the visit, the same
+         shape the phone's print uses), and the same stamp is what gets
+         written. */
+      const stamp = printedStamp(undefined, now ? whoFor(now) : undefined, docFor(cur.current!))
+      await printSlip(slipData(now ?? undefined, { ...cur.current!, ...stamp }))
       // status and printedAt are written HERE and only here, as their own
       // targeted patch: they are not in MINE, so no other tap on this screen
       // can drag a stale copy of them over what the desk did meanwhile
       // and WHO it was printed for, frozen in the same breath as the medicines:
       // the desk may correct a spelling tomorrow, and this paper may not change
-      const stamp = printedStamp(undefined, now ? whoFor(now) : undefined, docFor(cur.current!))
-      await db.visits.update(visitId, stamp)
+      const wrote = await db.visits.update(visitId, stamp)
+      if (!wrote) {
+        // The row went while the sheet was coming out. This is said under
+        // "That did not save" and not as a printer fault, because the printer
+        // did its part: there is a slip, and there is no record of it.
+        setSaveErr('This visit was removed on another screen while the slip was printing. '
+          + 'The slip in your hand is not on record. Take it back and add the patient to the queue again.')
+        return
+      }
       cur.current = { ...cur.current!, ...stamp }
       setVisit(cur.current)
       signal({ kind: 'printed', token: cur.current?.token ?? 0 })
@@ -634,17 +674,12 @@ export default function Compose({ visitId, onDone, onBack }: {
     // testsPaidAt is stripped too: the in-room tests were done once and paid
     // once against the ORIGINAL; the copy carries the readings so they print,
     // and daySummary skips amendments when it adds up test money.
-    const { fee: _fee, token: _tok, closedAt: _c, closeNote: _n, dispensedAt: _d, testsPaidAt: _t, ...rest } = v
-    await db.visits.add({
-      // the room's own numbering: an amended slip in Room 2 is a Room 2 token.
-      // dispensedAt and per-line given are stripped: the pharmacy has not
-      // touched THIS slip, whatever it handed over against the old one —
-      // otherwise the corrected medicines show as already given and the
-      // patient walks past the counter empty-handed.
-      ...rest, id, token: await nextToken(v.doctorId), printedAt: undefined,
-      lines: rest.lines.map(l => ({ ...l, given: undefined })),
-      status: 'waiting', createdAt: Date.now(), amendsId: v.id,
-    })
+    // The printed patient, the printed heading and the referral stay behind as
+    // well. What is left out, and why each, is in amendCopy (rx.ts), which a
+    // test holds to it.
+    // The token is the room's own numbering: an amended slip in Room 2 is a
+    // Room 2 token.
+    await db.visits.add(amendCopy(v, id, await nextToken(v.doctorId), Date.now()))
     onDone()
     location.hash = ''
     setTimeout(() => window.dispatchEvent(new CustomEvent('nuskho:open', { detail: id })), 0)
@@ -698,7 +733,7 @@ export default function Compose({ visitId, onDone, onBack }: {
 
       {/* Directly under the name, above everything he is about to write. */}
       <CareLine key={pt.id} alert={pt.alert} pregnant={visit.pregnant} sex={pt.sex}
-                disabled={locked}
+                disabled={locked || busy}
                 onAlert={saveAlert} onPregnant={savePregnant} />
 
       {/* Above everything, and not down by the PRINT button, because it is true
@@ -781,7 +816,11 @@ export default function Compose({ visitId, onDone, onBack }: {
           invisible to the only screen that can hand it over. */}
       {(chargesFee() || !!visit.fee) && <FeeBar visit={visit} onChange={reload} />}
 
-      <fieldset disabled={locked} style={{ border: 0, padding: 0, margin: 0, opacity: locked ? .55 : 1 }}>
+      {/* Disabled while a print is in flight as well. The lines are frozen
+          and the paper drawn before the visit is stamped, so a dose tapped in
+          between changed the record after the sheet had been rendered. The
+          PRINT button and its messages sit outside this fieldset. */}
+      <fieldset disabled={locked || busy} style={{ border: 0, padding: 0, margin: 0, opacity: locked ? .55 : 1 }}>
         {/* Vitals the compounder already took, and anything the doctor runs on a
             strip machine while the patient is sitting there. Both print. */}
         <Vitals which="vital" value={visit.vitals ?? {}} age={pt.age}

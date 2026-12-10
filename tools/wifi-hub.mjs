@@ -81,12 +81,30 @@ const server = createServer((req, res) => {
 
 /**
  * The relay. Every connection gets a number. Every message is stamped with
- * the number it came from. A message with a `to` goes to that number alone;
- * anything else goes to everyone else. The relay never reads further into a
+ * the number it came from. A message with a `to` goes to that number alone,
+ * or nowhere if that number has gone; a message with no `to` goes to everyone
+ * else. The relay never reads further into a
  * message than those two fields, on purpose: what the desk says to the record
  * holder is not this program's business.
  */
-const wss = new WebSocketServer({ server, path: '/bus' })
+/**
+ * ONLY THE APP THIS PROGRAM SERVED MAY OPEN THE WIRE.
+ *
+ * A browser sends an Origin header with every WebSocket it opens, and a web
+ * page from anywhere else, open in a tab on a machine inside the wifi, could
+ * otherwise connect here and listen. So a connection whose Origin is not this
+ * very address is refused. A connection with no Origin at all is not a
+ * browser: it is a program somebody ran on the building's own network, which
+ * the wifi password already decided to trust, and it is let through.
+ */
+const sameOrigin = info => {
+  const origin = info.origin
+  if (origin === undefined || origin === null || origin === '') return true
+  const host = String(info.req.headers.host || '')
+  return String(origin).toLowerCase() === ('http://' + host).toLowerCase()
+}
+
+const wss = new WebSocketServer({ server, path: '/bus', verifyClient: sameOrigin })
 let nextId = 1
 const socks = new Map()
 
@@ -101,9 +119,15 @@ wss.on('connection', ws => {
     if (!m || typeof m !== 'object') return
     m.from = id
     const out = JSON.stringify(m)
-    if (m.to && socks.has(m.to)) {
+    // ADDRESSED MEANS ADDRESSED. A message that names a recipient goes to
+    // that one socket or to nobody. It used to fall through to "everyone
+    // else" when the recipient had gone, so a prescription or a typed PIN
+    // meant for the record holder was handed to every phone in the building
+    // the moment the record holder blinked. Only a message with no `to` at
+    // all, like the record holder's heartbeat, is for the whole corridor.
+    if ('to' in m) {
       const s = socks.get(m.to)
-      if (s.readyState === 1) s.send(out)
+      if (s && s.readyState === 1) s.send(out)
       return
     }
     for (const [k, s] of socks) {

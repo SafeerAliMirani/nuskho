@@ -17,9 +17,9 @@ import { SUNRISE, SUN, SUNSET, MOON, TAB, HALF, CAP, SPOON, PLATE, CAL, DROP,
          EYE, EAR, NOSE, TUBE, SACHET, adviceIcon } from './icons'
 import { qrSvgSafe } from './qr'
 import { dxList, dxSd } from '../dx'
-import { course, courseUnitSd } from '../course'
+import { course, courseUnitSd, reviewedUnitSd } from '../course'
 import { SOS_PREFIX, sosMaxLine } from '../data/sos'
-import { formSdFor, formEnFor, doseSdFor, doseEnFor1, routeSdFor, routeEnFor, countable,
+import { formSdFor, formEnFor, doseEnFor1, routeSdFor, routeEnFor, countable,
          swallowed, sideMatters, sideSdFor, sideEnFor, timeSdFor, type TimeKey } from '../data/forms'
 import { filled } from '../data/vitals'
 
@@ -230,6 +230,12 @@ function mealIcon(meal: RxLine['meal'], compact: boolean, m: RxSnap, side?: 'R' 
  * plate and pill picture that means "after food", which is not what that paper
  * said and not what the patient was told.
  *
+ * SILENT MEANS UNDEFINED AND NOTHING ELSE. A medicine that had no route or no
+ * measure of its own used to freeze as the same silence, so giving it a 2.5 ml
+ * measure afterwards halved the total on a reprint. snapFor (rx.ts) now writes
+ * 'mouth' and 0 for those, both of which print exactly as an absent value
+ * does, and neither is undefined, so the medicine list is not asked again.
+ *
  * Everything a person reads on the slip, the brand, the strength, the Sindhi,
  * the unit, still comes from the snap alone and can never be rewritten.
  */
@@ -276,8 +282,10 @@ const formEn = (m: RxSnap) => formEnFor(m.form)
 
 /** What the patient picks up. Printed in the morning, midday and night columns.
  *  Falls back to the form's own word when a drug was saved before this split
- *  existed, and to nothing at all while the Sindhi is unread. */
-const doseUnitSd = (m: RxSnap) => (doseSdFor(m.form) ? (m.unitSd || doseSdFor(m.form)) : '')
+ *  existed or carries a word nobody reviewed, and to nothing at all while the
+ *  Sindhi is unread. The rule is reviewedUnitSd in course.ts, shared with the
+ *  course total so the two cannot print different words. */
+const doseUnitSd = (m: RxSnap) => reviewedUnitSd(m.unitSd, m.form)
 
 /**
  * The second line of the name cell: the Sindhi brand, then what is in the box.
@@ -688,8 +696,9 @@ function renderSheet(d: SlipData, lines: RxLine[], compact: boolean,
    * to survive a black and white laser and a photocopy.
    *
    * The words are the doctor's own, printed as typed and never interpreted.
-   * The Sindhi for "pregnant" is not reviewed yet, so the band prints English
-   * until it is, exactly like every other unreviewed string in this app.
+   * The Sindhi for "pregnant" was approved by the owner on 29 Oct 2026 and
+   * prints in brackets beside the English. A test in layoutkey.test.ts holds
+   * the two together.
    */
   const alertText = (d.patientAlert ?? '').trim()
   /* THE FLAG IS ON THE VISIT AND THE SEX IS ON THE PATIENT, SO THEY CAN FALL

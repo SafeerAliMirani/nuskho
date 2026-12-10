@@ -88,19 +88,38 @@ function BulkSindhi({ live, onDone }: { live: Drug[]; onDone: () => Promise<void
   const [pick, setPick] = useState<Record<string, boolean>>({})
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState('')
-  if (!waiting.length) return null
+  /** how many ticked names were left unapproved because their Sindhi had
+   *  changed since this list was drawn */
+  const [skipped, setSkipped] = useState(0)
+  if (!waiting.length && !skipped) return null
 
   const chosen = waiting.filter(d => pick[d.id])
   const allOn = chosen.length === waiting.length && waiting.length > 0
 
   async function approve() {
     if (!chosen.length || busy) return
-    setBusy(true); setErr('')
+    setBusy(true); setErr(''); setSkipped(0)
     try {
       // one write per medicine, the same update the box below makes, so a
       // failure part-way leaves the ones already done correctly approved
-      for (const d of chosen) await db.drugs.update(d.id, { sdReviewed: true })
+      /* THE TICK GOES ON THE WORD THAT WAS READ, NOT ON THE ROW.
+         This list was drawn when the screen opened. If a name's Sindhi has
+         been edited since, in the box below or on another device, approving
+         by id alone would stamp "read" on a word nobody saw. So each row is
+         read again in the same transaction that writes, and is approved only
+         when its Sindhi is still exactly the word that was on this screen. */
+      let missed = 0
+      for (const d of chosen) {
+        const done = await db.transaction('rw', db.drugs, async () => {
+          const now = await db.drugs.get(d.id)
+          if (!now || (now.sd ?? '') !== (d.sd ?? '')) return false
+          await db.drugs.update(d.id, { sdReviewed: true })
+          return true
+        })
+        if (!done) missed++
+      }
       setPick({})
+      setSkipped(missed)
       await onDone()
     } catch (e) {
       console.error('[nuskho] a batch Sindhi approval was not saved', e)
@@ -120,6 +139,12 @@ function BulkSindhi({ live, onDone }: { live: Drug[]; onDone: () => Promise<void
         and it keeps printing English, which is safe.
       </p>
       {err && <Note tone="stop" title="Not all saved">{err}</Note>}
+      {skipped > 0 && (
+        <Note tone="stop" title="Not all approved">
+          {skipped === 1 ? 'One name was' : skipped + ' names were'} not approved, because the Sindhi
+          was changed after this list was shown. Read {skipped === 1 ? 'it' : 'them'} again below.
+        </Note>
+      )}
       <div className="row" style={{ margin: '6px 0 10px', gap: 8 }}>
         <button className="lnk" onClick={() =>
           setPick(allOn ? {} : Object.fromEntries(waiting.map(d => [d.id, true])))}>

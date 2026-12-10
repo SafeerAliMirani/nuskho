@@ -140,6 +140,9 @@ export function layoutKey(d: SlipData): string {
       const m = l.snap ?? g
       return [l.drugId, l.dose.m, l.dose.d, l.dose.e ?? 0, l.dose.n, l.meal, l.days,
               m?.brand, m?.strength, m?.generic, m?.sd, m?.sdReviewed, m?.unitSd, m?.form,
+              // where it goes changes the site picture and its label, and the bottle
+              // measure changes the total; both read the way printed() reads them
+              m?.route ?? g?.route, m?.mlPerDose ?? g?.mlPerDose,
               // the doctor's own line under the medicine: its own row in the name cell
               l.note,
               // an SOS line draws a reason and a cap instead of the dose cells

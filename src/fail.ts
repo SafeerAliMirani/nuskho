@@ -43,6 +43,13 @@ function nameOf(e: unknown): string {
   return bits.join(' ')
 }
 
+/** Is this error, or the one Dexie wrapped inside it, called exactly this? */
+function nameIs(e: unknown, name: string): boolean {
+  const o = e as { name?: unknown; inner?: unknown } | null | undefined
+  if (!o || typeof o !== 'object') return false
+  return o.name === name || (o.inner ? nameIs(o.inner, name) : false)
+}
+
 /**
  * The sentence to put in front of a person, for a failure while saving.
  *
@@ -61,9 +68,17 @@ export function whyItFailed(e: unknown, did = 'It was not saved'): string {
       + 'Take a backup to the pen drive now, then free some space on the disk. '
       + 'Use the paper pad until it is done.'
 
+  // The records were last opened by a NEWER copy of Nuskho than this one. This
+  // used to fall into the sentence below and tell him to close other tabs,
+  // which can never help: there are none, and the old folder will refuse the
+  // same way every time. Asked of the name alone, not of the message.
+  if (nameIs(e, 'VersionError'))
+    return `${did}. This is an older copy of Nuskho than the one that last opened these records. `
+      + 'Nothing has been lost. Close this one and open Nuskho from the newer folder.'
+
   // Another window has the database open at a different version, or an upgrade
   // is waiting for this tab to let go. Both are fixed by the same two actions.
-  if (has('VersionError', 'blocked', 'UpgradeError', 'AbortError', 'DatabaseClosed'))
+  if (has('blocked', 'UpgradeError', 'AbortError', 'DatabaseClosed'))
     return `${did}. Another Nuskho window on this computer is holding the records. `
       + 'Close every other Nuskho tab, then reload this page. Nothing has been lost.'
 

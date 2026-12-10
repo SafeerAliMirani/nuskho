@@ -110,12 +110,18 @@ const ALIAS: Record<string, string> = {
  *  unreviewed word in specialty.ts. */
 export const dxSd = (en: string): string => {
   const k = en.trim()
-  return REVIEWED[k] ?? REVIEWED[ALIAS[k] ?? ''] ?? ''
+  // Own entries only. A diagnosis typed as "constructor" or "toString" names
+  // something every plain object inherits, and indexing with it handed back a
+  // function whose source text would then print where the Sindhi goes.
+  const own = (o: Record<string, string>, key: string): string | undefined =>
+    Object.prototype.hasOwnProperty.call(o, key) ? o[key] : undefined
+  return own(REVIEWED, k) ?? own(REVIEWED, own(ALIAS, k) ?? '') ?? ''
 }
 
 /** The reviewed entry an alias points at, for the tests and for anyone
  *  auditing which labels lean on somebody else's review. */
-export const aliasOf = (en: string): string | undefined => ALIAS[en.trim()]
+export const aliasOf = (en: string): string | undefined =>
+  Object.prototype.hasOwnProperty.call(ALIAS, en.trim()) ? ALIAS[en.trim()] : undefined
 
 /** Every diagnosis on this visit, new field first, old field as one item. */
 export function dxList(v: Pick<Visit, 'diagnoses' | 'diagnosis'>): string[] {

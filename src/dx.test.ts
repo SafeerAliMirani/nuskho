@@ -179,3 +179,13 @@ describe('the fitter watches it, which is the batch 26 rule', () => {
     expect(layoutKey(d({ diagnoses: ['Fever'] }))).not.toBe(layoutKey(d({ diagnoses: ['Cough'] })))
   })
 })
+
+describe('a diagnosis typed as a word every object already has', () => {
+  it('prints no Sindhi, and never a function', () => {
+    // these used to index the plain objects and come back as inherited things
+    for (const en of ['constructor', 'toString', '__proto__', 'hasOwnProperty', ' valueOf ']) {
+      expect(dxSd(en)).toBe('')
+      expect(aliasOf(en)).toBeUndefined()
+    }
+  })
+})

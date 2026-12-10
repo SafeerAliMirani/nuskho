@@ -354,10 +354,39 @@ export async function grantDiscount(id: string, newAmount: number, note?: string
   })
 }
 
-export async function markRefunded(id: string) {
-  const v = await db.visits.get(id)
-  if (!v?.fee) return
-  await db.visits.update(id, { fee: { ...v.fee, refundedAt: Date.now() } })
+/**
+ * THE DESK SAYS THE MONEY CAME IN, AND SAYS NOTHING ELSE.
+ *
+ * The desk used to write back the whole fee as its own row last showed it,
+ * with the state changed to paid. If the doctor had just reduced a due fee
+ * from 500 to 300 and the row had not refreshed, "Rs 500 received" wrote 500
+ * paid and erased both the reduction and his note. So the fee is read again
+ * inside the transaction and only the state and the time are changed on it.
+ * The fee as it now stands is handed back, so the screen can say what was
+ * actually recorded when that is not what the button said. A fee that is no
+ * longer due comes back exactly as it is, untouched.
+ */
+export async function markFeePaid(id: string): Promise<Fee | undefined> {
+  return db.transaction('rw', db.visits, async () => {
+    const live = await db.visits.get(id)
+    if (!live?.fee) return undefined
+    if (live.fee.state !== 'due' || live.fee.amount <= 0) return live.fee
+    const fee: Fee = { ...live.fee, state: 'paid', at: Date.now() }
+    await db.visits.update(id, { fee })
+    return fee
+  })
+}
+
+/** The counter handed the refund back. Read and written together, for the
+ *  same reason as grantDiscount, and refused when nothing is owed back or it
+ *  was already handed back: a second tap must not move the time of the first. */
+export async function markRefunded(id: string): Promise<boolean> {
+  return db.transaction('rw', db.visits, async () => {
+    const v = await db.visits.get(id)
+    if (!v?.fee || !v.fee.refund || v.fee.refundedAt) return false
+    await db.visits.update(id, { fee: { ...v.fee, refundedAt: Date.now() } })
+    return true
+  })
 }
 
 /** Patients who are owed money and have not collected it yet. */
@@ -421,6 +450,9 @@ export async function markTestsPaid(visitId: string): Promise<void> {
   await db.transaction('rw', db.visits, async () => {
     const live = await db.visits.get(visitId)
     if (!live) return
+    // A second tap must not move the time or take today's price list to money
+    // that is already in the drawer at the price it was taken at.
+    if (live.testsPaidAt) return
     await db.visits.update(visitId, {
       testsPaidAt: Date.now(),
       testsPaidAmount: chargeTotal(chargesFor(live.vitals, INSTANT)),

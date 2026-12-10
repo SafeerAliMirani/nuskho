@@ -31,6 +31,12 @@ adoptOldPin()
 // difference between a bad evening and a lost practice.
 keepStorage().then(() => snapshotDaily()).catch(() => { /* never block the app */ })
 
+// And again every hour. A clinic PC is left on with this tab open for days,
+// and a copy taken only at startup is a copy that stops being taken. The call
+// reads one stored time and returns at once unless a day has passed, so the
+// timer costs nothing on the other twenty three hours.
+setInterval(() => { snapshotDaily().catch(() => { /* never block the app */ }) }, 3600000)
+
 /**
  * The practice copy clears itself after a gap — see demo.ts.
  *

@@ -30,7 +30,7 @@ export default function Pharmacy({ visits, onChange }: {
   onChange: () => void
 }) {
   const [q, setQ] = useState('')
-  const [names, setNames] = useState<Record<string, { name: string; code: string }>>({})
+  const [names, setNames] = useState<Record<string, { name: string; code: string; live: string }>>({})
   const [open, setOpen] = useState<string | null>(null)
   /** Inline partial-give count, replacing prompt(): see Mirror.tsx's shop
    *  counter for why a dialog dies silently on iOS. */
@@ -44,11 +44,23 @@ export default function Pharmacy({ visits, onChange }: {
 
   if (printed.length && Object.keys(names).length !== printed.length) {
     db.patients.bulkGet(printed.map(v => v.patientId)).then(ps => {
-      const m: Record<string, { name: string; code: string }> = {}
+      /* THE NAME AND NUMBER ON THE PAPER, NOT ON TODAY'S RECORD.
+         Every slip here has been printed, so it carries the patient as it
+         named him (`who`). After a merge or a corrected spelling the live
+         record says something else, the counter was shown that, and in a
+         rented shop the number scanned off the paper answered "No slip with
+         that number". `code` is what the paper says; `live` is the record's
+         number now, kept so that either one finds the slip. Slips printed
+         before the freeze existed have no `who` and read the record, as
+         before. */
+      const m: Record<string, { name: string; code: string; live: string }> = {}
       printed.forEach((v, i) => {
-        m[v.id] = ps[i]
-          ? { name: ps[i]!.name, code: patientCode(ps[i]!.num) }
-          : { name: '—', code: '' }
+        const live = ps[i] ? patientCode(ps[i]!.num) : ''
+        m[v.id] = {
+          name: v.who?.name ?? ps[i]?.name ?? '—',
+          code: v.who ? patientCode(v.who.num) : live,
+          live,
+        }
       })
       setNames(m)
     })
@@ -78,11 +90,12 @@ export default function Pharmacy({ visits, onChange }: {
   const shown = printed.filter(v => {
     if (!needle) return wholeDay
     const n = names[v.id]
-    if (n && sameCode(n.code, needle)) return true
+    if (n && (sameCode(n.code, needle) || sameCode(n.live, needle))) return true
     // The clinic's own counter, already looking at the day, may narrow it with
     // a few digits or a token. A shop renting space is not looking at the day,
     // so for it there is nothing to narrow and only the full number opens one.
-    return wholeDay && (String(v.token) === needle || (!!n && n.code.includes(needle)))
+    return wholeDay && (String(v.token) === needle
+      || (!!n && (n.code.includes(needle) || n.live.includes(needle))))
   })
 
   /**

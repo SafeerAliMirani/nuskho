@@ -1292,6 +1292,9 @@ function BackupTab() {
           {!!rep.numberClashes && (
             <div><span>Left out: their patient number already belongs to someone here</span><b>{rep.numberClashes}</b></div>
           )}
+          {!!rep.sindhiToRead && (
+            <div><span>Sindhi names from another clinic, sent to be read here before they print</span><b>{rep.sindhiToRead}</b></div>
+          )}
         </div>
       )}
 
@@ -1350,7 +1353,7 @@ function Snapshots() {
     try {
       const text = await snapshotText(at)
       if (!text) { setErr('That snapshot is no longer on this machine.'); return }
-      setRep(await restore(readBackup(text)))
+      setRep(await restore(readBackup(text), false, true))
     } catch (e) {
       setErr(e instanceof Error ? e.message : 'That snapshot could not be read.')
     } finally { setBusy(0) }
@@ -1404,6 +1407,9 @@ function Snapshots() {
           <div><span>Already here, left alone</span><b>{rep.skipped}</b></div>
           {!!rep.numberClashes && (
             <div><span>Left out: their patient number already belongs to someone here</span><b>{rep.numberClashes}</b></div>
+          )}
+          {!!rep.sindhiToRead && (
+            <div><span>Sindhi names from another clinic, sent to be read here before they print</span><b>{rep.sindhiToRead}</b></div>
           )}
         </div>
       )}

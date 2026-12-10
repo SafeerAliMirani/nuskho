@@ -75,12 +75,27 @@ export function linesReady(lines: RxLine[], drugs: Record<string, Drug>): {
  * is not consulted again. When a field is added to RxSnap it belongs here the
  * same day, and the literal-comparison test in refer.test.ts reads this exact
  * function to enforce that.
+ *
+ * AND IT MUST SAY "NONE" OUT LOUD. printed() in renderSlip.ts asks the live
+ * medicine for `route` and `mlPerDose` when a snapshot is silent, because the
+ * snapshots made before these two fields were copied are silent about
+ * everything. A medicine that simply had no route or no measure froze as the
+ * same silence, so setting 2.5 ml in the Review queue a month later changed
+ * the total on a reprint while the pharmacy counter, which reads the snapshot
+ * alone, kept the old one. So a medicine with nothing set freezes as the
+ * value that already means nothing set: 'mouth' ("absent means by mouth", see
+ * Route in types.ts, and the printer treats the two identically) and 0 ml
+ * (course.ts counts anything not above zero as the ordinary 5 ml spoon). Only
+ * a line whose medicine has gone from the list stays silent, and that line
+ * cannot print at all: see linesReady.
  */
 export function snapFor(g: Drug | undefined): RxSnap {
   return {
     brand: g?.brand ?? '', strength: g?.strength ?? '', generic: g?.generic ?? '',
     sd: g?.sd ?? '', sdReviewed: g?.sdReviewed === true, unitSd: g?.unitSd ?? '',
-    form: g?.form ?? 'tab', route: g?.route, mlPerDose: g?.mlPerDose,
+    form: g?.form ?? 'tab',
+    route: g ? (g.route ?? 'mouth') : undefined,
+    mlPerDose: g ? (g.mlPerDose ?? 0) : undefined,
   }
 }
 
@@ -139,15 +154,63 @@ export function vitalsBlocker(v: Visit): string | null {
  */
 /**
  * The heading as a sheet will carry it, built in one place so the desk and the
- * phone cannot freeze it differently. Undefined for a solo clinic, where the
- * profile is the heading and is not per-visit.
+ * phone cannot freeze it differently.
+ *
+ * A SOLO CLINIC GETS ONE TOO. This used to answer undefined when the visit had
+ * no room doctor, which is every visit in a one-doctor clinic, so nothing was
+ * frozen and every reprint read today's profile: a degree or a registration
+ * number corrected in Setup rewrote the heading of slips printed months
+ * before. The profile is copied here field for field as renderSlip reads it
+ * when it is handed no doctor, so a solo slip looks exactly as it always did
+ * and simply stops changing afterwards. Solo slips printed before this carry
+ * no `doc` and keep reading the profile, as they always have.
  */
-export function docFor(v: Visit): DocSnap | undefined {
+export function docFor(v: Visit): DocSnap {
   const room = doctorById(v.doctorId)
-  return room ? {
+  if (room) return {
     nameEn: room.nameEn, nameSd: room.nameSd,
     degreesEn: room.degreesEn ?? '', degreesSd: room.degreesSd ?? '', reg: room.reg ?? '',
-  } : undefined
+  }
+  const p = profile()
+  return {
+    nameEn: p.doctorEn ?? '', nameSd: p.doctorSd ?? '',
+    degreesEn: p.degreesEn ?? '', degreesSd: p.degreesSd ?? '', reg: p.reg ?? '',
+  }
+}
+
+/**
+ * AN AMENDMENT IS A NEW, UNPRINTED PRESCRIPTION, AND IT CARRIES NOTHING THAT
+ * BELONGS TO THE PAPER ALREADY HANDED OVER.
+ *
+ * The medicines come across, frozen as they were, so the doctor corrects from
+ * what the patient is actually holding. Everything that records an EVENT on
+ * the original stays behind:
+ *
+ *   fee, token, testsPaidAt   paid once, against the original, and counted once
+ *   closedAt, closeNote       the original's ending, not this one's
+ *   dispensedAt, given        the pharmacy has not touched THIS slip, whatever
+ *                             it handed over against the old one
+ *   who, doc                  the patient and the heading AS PRINTED on the old
+ *                             slip. Copied across, they printed on the new one
+ *                             too, so an allergy typed between the two prints
+ *                             was missing from the corrected paper while the
+ *                             record said it was there.
+ *   sentOn                    the referral belongs to the original visit, and
+ *                             a copy of it let Undo on the amendment cancel
+ *                             the other room's token.
+ *
+ * Pure, and here rather than in the screen, so a test can hold it to that.
+ */
+export function amendCopy(v: Visit, id: string, token: number, now: number): Visit {
+  const {
+    fee: _fee, token: _tok, closedAt: _c, closeNote: _n, dispensedAt: _d, testsPaidAt: _t,
+    who: _who, doc: _doc, sentOn: _sent, printedAt: _p, ...rest
+  } = v
+  return {
+    ...rest, id, token,
+    lines: rest.lines.map(({ given: _g, ...l }) => l),
+    status: 'waiting', createdAt: now, amendsId: v.id,
+  }
 }
 
 export function slipDoctorMissing(v: Visit): string | null {
@@ -188,15 +251,20 @@ export const printedStamp = (lines?: RxLine[], who?: WhoSnap, doc?: DocSnap) => 
  * anything up.
  */
 export function slipDataFor(v: Visit, pt: Patient, drugs: Record<string, Drug>): SlipData {
+  /* THE FROZEN COPIES COUNT ONLY ON A VISIT THAT HAS BEEN PRINTED. They are
+     written by the print and by nothing else, so on an unprinted visit a `who`
+     or a `doc` can only be something carried in from another slip, and
+     believing it there prints one patient's old details on a new paper. */
+  const frozen = !!v.printedAt
   // the frozen heading wins once there is one: see DocSnap in types.ts
-  const room = v.doc ?? doctorById(v.doctorId)
+  const room = (frozen ? v.doc : undefined) ?? doctorById(v.doctorId)
   /* WHAT THE PAPER SAYS, WHICH AFTER PRINTING IS NOT THE LIVE RECORD.
      A visit that has been printed carries its own copy of the patient, so a
      spelling corrected in October cannot change what this app says it printed
      in March, and a reprint still matches the slip in the patient's hand.
      Absent on every unprinted visit and on everything printed before the
      freeze existed, and both fall back to the record, exactly as before. */
-  const w = v.who
+  const w = frozen ? v.who : undefined
   return {
     visit: v,
     patientName: w?.name ?? pt.name,

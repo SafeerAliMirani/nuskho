@@ -53,7 +53,7 @@ describe('the sentence a person reads when a write refuses', () => {
   })
 
   it('a second window holding the records says close it and reload', () => {
-    const e = Object.assign(new Error('x'), { name: 'VersionError' })
+    const e = Object.assign(new Error('x'), { name: 'DatabaseClosedError' })
     const s = whyItFailed(e, 'The token was not closed')
     expect(s).toMatch(/Close every other Nuskho tab/)
     expect(s).toMatch(/Nothing has been lost/)

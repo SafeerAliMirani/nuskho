@@ -1161,9 +1161,12 @@ function MDr({ s, docId }: { s: WireState; docId: string | null }) {
   const formRef = useRef({ lines, dxs, tests, advice, nextVisit })
   formRef.current = { lines, dxs, tests, advice, nextVisit }
   const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
-  /** stops two saves overlapping; deliberately not the `busy` state above, so
-   *  a background save never disables a button the doctor is looking at */
-  const savingRef = useRef(false)
+  /** The save on its way to the clinic machine, if there is one. Deliberately
+   *  not the `busy` state above, so a background save never disables a button
+   *  the doctor is looking at. */
+  const inFlight = useRef<Promise<boolean> | null>(null)
+  /** The form the clinic machine last accepted, and for which patient. */
+  const landed = useRef<{ id: string; f: typeof formRef.current } | null>(null)
 
   function touch() {
     if (saveTimer.current) clearTimeout(saveTimer.current)
@@ -1173,15 +1176,46 @@ function MDr({ s, docId }: { s: WireState; docId: string | null }) {
   /** Send whatever is pending now. Used by the debounce above, and awaited
    *  directly before print and before leaving the patient, so nothing typed
    *  in the last 600ms is ever left behind on the record holder. */
+  /**
+   * AN EDIT MADE WHILE A SAVE WAS ON THE WIRE USED TO BE LEFT BEHIND.
+   *
+   * This answered "saved" the moment it found an earlier save still going,
+   * without sending anything. A line added in that half second was on the
+   * screen and not on the record, and PRINT, which trusts this answer, printed
+   * the slip without it.
+   *
+   * So it waits for the earlier save, and then looks at the form again. If the
+   * form is no longer what the clinic machine accepted, it sends once more.
+   * The answer is true only when what is on the screen now is what the clinic
+   * machine holds. If the earlier save failed, this says so too: the screen
+   * has been put back to the clinic machine's copy, and the doctor should
+   * look at it before anything is printed.
+   */
   async function flush(): Promise<boolean> {
     if (saveTimer.current) { clearTimeout(saveTimer.current); saveTimer.current = null }
     if (!openId || visit?.printedAt) return true
-    if (savingRef.current) return true
-    savingRef.current = true
+    while (inFlight.current) {
+      if (!(await inFlight.current)) return false
+    }
     const f = formRef.current
+    const was = landed.current
+    if (was && was.id === openId && was.f.lines === f.lines && was.f.dxs === f.dxs
+        && was.f.tests === f.tests && was.f.advice === f.advice && was.f.nextVisit === f.nextVisit) {
+      return true   // nothing has changed since the save that landed
+    }
+    const going = sendForm(openId, f)
+    inFlight.current = going
+    try {
+      return await going
+    } finally {
+      if (inFlight.current === going) inFlight.current = null
+    }
+  }
+
+  async function sendForm(id: string, f: typeof formRef.current): Promise<boolean> {
     try {
       const r = await intent('saveRx', {
-        visitId: openId, lines: f.lines,
+        visitId: id, lines: f.lines,
         diagnoses: f.dxs,
         tests: f.tests, advice: f.advice,
         nextVisit: f.nextVisit || undefined,
@@ -1191,13 +1225,12 @@ function MDr({ s, docId }: { s: WireState; docId: string | null }) {
         await resync()   // the host's state is the truth; this screen catches up to it
         return false
       }
+      landed.current = { id, f }
       return true
     } catch (e) {
       console.error('[nuskho] the prescription was not saved', e)
       setErr(whyItFailed(e, 'That change was not saved'))
       return false
-    } finally {
-      savingRef.current = false
     }
   }
 
@@ -1219,7 +1252,9 @@ function MDr({ s, docId }: { s: WireState; docId: string | null }) {
   useEffect(() => () => { if (saveTimer.current) clearTimeout(saveTimer.current) }, [])
 
   async function openRow(vid: string) {
-    await flush()   // whatever was pending on the last patient lands first
+    // Whatever was pending on the last patient lands first. If it did not
+    // land, stay with him, as Back does: the sentence on the screen says why.
+    if (!(await flush())) return
     setErr(''); setQ(''); setVisit(null); setOpenId(vid)
     const r = await ask('open:' + vid, 'That patient could not be opened', 'openVisit', { visitId: vid })
     if (r) applyVisit(r.v as WireOpenVisit)

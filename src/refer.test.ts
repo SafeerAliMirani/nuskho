@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest'
 import { printedStamp } from './rx'
 import { renderSlip, type SlipData } from './print/renderSlip'
-import { destinationEn, destinationSd } from './refer'
+import { destinationEn, destinationSd, untouched } from './refer'
 import type { Visit } from './types'
 
 /**
@@ -795,5 +795,53 @@ describe('whose name a printed slip keeps', () => {
   it('carries no heading when there is nothing to freeze, so a solo clinic still prints its profile', () => {
     expect('doc' in printedStamp()).toBe(false)
     expect('doc' in printedStamp(undefined, undefined, undefined)).toBe(false)
+  })
+})
+
+/**
+ * UNDO DELETES THE OTHER ROOM'S TOKEN, SO THIS IS WHAT STANDS IN FRONT OF IT.
+ *
+ * The old guard looked at lines, print and status. A fee paid at the desk, a
+ * reading, a diagnosis or a ticked test all passed it, and one tap in the
+ * sending room then destroyed them: money in the drawer with no record.
+ */
+describe('whether a referred token is still only a place in a queue', () => {
+  const raised = (over: Partial<Visit> = {}): Visit =>
+    visit({ id: 'V2', fromVisitId: 'V1', fee: { amount: 500, state: 'due', at: 1 }, ...over })
+
+  it('is untouched exactly as the referral wrote it, charged or not', () => {
+    expect(untouched(raised())).toBe(true)
+    expect(untouched(raised({ fee: { amount: 0, state: 'waived', at: 1 } }))).toBe(true)
+    expect(untouched(raised({ fee: undefined }))).toBe(true)
+    expect(untouched(raised({ vitals: {} }))).toBe(true)
+  })
+
+  it('is touched once the fee was taken at the desk', () => {
+    expect(untouched(raised({ fee: { amount: 500, state: 'paid', at: 2 } }))).toBe(false)
+    // collected and then waived by the doctor: the money was still in the drawer
+    expect(untouched(raised({ fee: { amount: 500, state: 'waived', at: 2, refund: 500 } }))).toBe(false)
+  })
+
+  it('is touched by a reading, and by test money taken for one', () => {
+    expect(untouched(raised({ vitals: { bp: '120/80' } }))).toBe(false)
+    expect(untouched(raised({ testsPaidAt: 5 }))).toBe(false)
+  })
+
+  it('is touched by a finding, in the new field or the old one', () => {
+    expect(untouched(raised({ diagnoses: ['Fever'] }))).toBe(false)
+    expect(untouched(raised({ diagnosis: 'Fever' }))).toBe(false)
+  })
+
+  it('is touched by a test or an advice line', () => {
+    expect(untouched(raised({ tests: ['CBC'] }))).toBe(false)
+    expect(untouched(raised({ advice: ['Rest'] }))).toBe(false)
+  })
+
+  it('still refuses everything the old guard refused', () => {
+    const line = { drugId: 'd1', dose: { m: 1, d: 0, n: 0 }, meal: 'after', days: 3 } as unknown as Visit['lines'][number]
+    expect(untouched(raised({ lines: [line] }))).toBe(false)
+    expect(untouched(raised({ printedAt: 9 }))).toBe(false)
+    for (const status of ['seen', 'done', 'left', 'cancelled', 'referred'] as const)
+      expect(untouched(raised({ status }))).toBe(false)
   })
 })

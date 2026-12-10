@@ -2,6 +2,7 @@ import { db, uid, nextToken, closeVisit } from './db'
 import { doctorById, visitDoctorId, activeDoctors, isSitting, type Doctor } from './doctors'
 import { currentDoctorId } from './roles'
 import { signal } from './ui/bus'
+import { dxList } from './dx'
 import type { Visit, SentOn } from './types'
 
 /**
@@ -109,66 +110,81 @@ export type SendResult =
  * expecting him at.
  */
 export async function sendOn(visitId: string, p: SendOn): Promise<SendResult> {
-  const v = await db.visits.get(visitId)
-  if (!v) return { ok: false, why: 'That token is gone.' }
-
   const note = p.note.trim().slice(0, 240)
   if (!note) return { ok: false, why: 'Say why you are sending him. It is the only thing the other doctor gets.' }
 
   const to = p.toDoctorId ? doctorById(p.toDoctorId) : undefined
   const place = (p.toPlace ?? '').trim().slice(0, 80)
   if (!to && !place) return { ok: false, why: 'Choose a room, or type where he is going.' }
-  if (to && to.id === visitDoctorId(v.doctorId)) return { ok: false, why: 'That is this room.' }
 
-  let toVisitId: string | undefined
-  let token: number | undefined
+  /* READ, CHECK, RAISE AND RECORD TOGETHER.
+     The "already sent" check used to sit below the add, so a second send that
+     was refused had already left a token in the other room's queue, with a fee
+     due at the counter and nothing pointing at it. The check now comes before
+     anything is written, and the whole thing is one transaction, so two taps
+     landing together cannot both pass it and a failure half way leaves
+     neither a token without a note nor a note without a token. Everything
+     awaited in here is the visits table; the token counter's own mark is
+     localStorage, which is not awaited. */
+  const done = await db.transaction('rw', db.visits, async () => {
+    const v = await db.visits.get(visitId)
+    if (!v) return { ok: false as const, why: 'That token is gone.' }
+    if (to && to.id === visitDoctorId(v.doctorId)) return { ok: false as const, why: 'That is this room.' }
 
-  if (to) {
-    token = await nextToken(to.id)
-    toVisitId = uid()
-    await db.visits.add({
-      id: toVisitId, patientId: v.patientId, token, status: 'waiting',
-      createdAt: Date.now(), lines: [], tests: [], advice: [],
-      doctorId: to.id,
-      fromVisitId: visitId,
-      // The second room charges its own fee, or the doctor decides it does not.
-      // Either way it is DUE, never paid: the money has not been taken, and a
-      // fee the app records as collected is money the drawer will be short.
-      fee: p.charge && to.fee > 0
-        ? { amount: to.fee, state: 'due' as const, at: Date.now() }
-        : { amount: 0, state: 'waived' as const, at: Date.now() },
-      // He carries the urgency with him. A doctor does not send a patient down
-      // the corridor mid-consultation for a mild thing.
-      urgent: v.urgent || undefined,
-    })
-  }
+    /* ONE REFERRAL AT A TIME.
+       Sending again without undoing the first overwrote sentOn and left the
+       first room's token standing in its queue, with its fee still due. That
+       doctor opens a referred patient and sees an empty card, because incoming()
+       matches on toVisitId and the record no longer points at him. The desk,
+       meanwhile, shows two room fees for one patient. Undo is one tap and it
+       cleans both up, so the honest answer is to ask for it. */
+    if (v.sentOn) return { ok: false as const, why: 'He is already sent on. Undo that first, then send him again.' }
 
-  /* ONE REFERRAL AT A TIME.
-     Sending again without undoing the first overwrote sentOn and left the
-     first room's token standing in its queue, with its fee still due. That
-     doctor opens a referred patient and sees an empty card, because incoming()
-     matches on toVisitId and the record no longer points at him. The desk,
-     meanwhile, shows two room fees for one patient. Undo is one tap and it
-     cleans both up, so the honest answer is to ask for it. */
-  if (v.sentOn) return { ok: false, why: 'He is already sent on. Undo that first, then send him again.' }
+    let toVisitId: string | undefined
+    let token: number | undefined
 
-  const sentOn: SentOn = {
-    toDoctorId: to?.id, toPlace: to ? undefined : place,
-    note, at: Date.now(), toVisitId,
-  }
-  await db.visits.update(visitId, { sentOn })
+    if (to) {
+      token = await nextToken(to.id)
+      toVisitId = uid()
+      await db.visits.add({
+        id: toVisitId, patientId: v.patientId, token, status: 'waiting',
+        createdAt: Date.now(), lines: [], tests: [], advice: [],
+        doctorId: to.id,
+        fromVisitId: visitId,
+        // The second room charges its own fee, or the doctor decides it does not.
+        // Either way it is DUE, never paid: the money has not been taken, and a
+        // fee the app records as collected is money the drawer will be short.
+        fee: p.charge && to.fee > 0
+          ? { amount: to.fee, state: 'due' as const, at: Date.now() }
+          : { amount: 0, state: 'waived' as const, at: Date.now() },
+        // He carries the urgency with him. A doctor does not send a patient down
+        // the corridor mid-consultation for a mild thing.
+        urgent: v.urgent || undefined,
+      })
+    }
 
-  // A consultation that produced no paper ENDS as referred. One that already
-  // printed stays 'done': the prescription happened, and rewriting its ending
-  // would take a printed slip out of the evening's count of printed slips.
-  if (!v.printedAt && v.status === 'waiting') await closeVisit(visitId, 'referred')
+    const sentOn: SentOn = {
+      toDoctorId: to?.id, toPlace: to ? undefined : place,
+      note, at: Date.now(), toVisitId,
+    }
+    await db.visits.update(visitId, { sentOn })
 
+    // A consultation that produced no paper ENDS as referred. One that already
+    // printed stays 'done': the prescription happened, and rewriting its ending
+    // would take a printed slip out of the evening's count of printed slips.
+    if (!v.printedAt && v.status === 'waiting') await closeVisit(visitId, 'referred')
+
+    return { ok: true as const, token, patientId: v.patientId, urgent: !!v.urgent }
+  })
+  if (!done.ok) return done
+
+  const { token } = done
   if (to && token) {
-    const pt = await db.patients.get(v.patientId)
+    const pt = await db.patients.get(done.patientId)
     // The same chime the desk hears for any new token. Deliberately NOT a new
     // kind of alert: nothing clinical travels on the bus, and a referral is a
     // patient arriving in a queue.
-    signal({ kind: v.urgent ? 'urgent' : 'patient', token, name: pt?.name ?? '' })
+    signal({ kind: done.urgent ? 'urgent' : 'patient', token, name: pt?.name ?? '' })
   }
 
   return { ok: true, token, room: to?.room }
@@ -189,15 +205,47 @@ export async function unsend(visitId: string): Promise<SendResult> {
      the same fault as editing it. */
   if (v.printedAt)
     return { ok: false, why: 'That is already printed on his slip. Sending him somewhere else now would leave him holding paper for a room that is not expecting him.' }
-  const other = v.sentOn.toVisitId ? await db.visits.get(v.sentOn.toVisitId) : undefined
-  if (other && (other.lines.length > 0 || other.printedAt || other.status !== 'waiting'))
-    return { ok: false, why: 'That room has already started. Ask them.' }
-  if (other) await db.visits.delete(other.id)
-  await db.visits.update(visitId, { sentOn: undefined })
-  // back in the queue, and not "closed at" anything: closeVisit stamps an
-  // ending, and a token that is waiting again has none
-  if (v.status === 'referred') await db.visits.update(visitId, { status: 'waiting', closedAt: undefined, closeNote: undefined })
-  return { ok: true }
+  /* THE CHECK AND THE DELETE ARE ONE ACT, AND THE CHECK LOOKS AT EVERYTHING.
+     It looked only at lines, print and status, and then deleted outside any
+     transaction. A patient who had already paid the other room's fee at the
+     desk, or had a reading taken on that token, or a diagnosis or tests ticked
+     by the other doctor, lost all of it to one tap in this room: money in the
+     drawer with no record it was ever taken. So the row is read again inside
+     the transaction that deletes it, and anything on it at all is a refusal. */
+  return db.transaction('rw', db.visits, async (): Promise<SendResult> => {
+    const live = await db.visits.get(visitId)
+    if (!live?.sentOn) return { ok: false, why: 'Nothing to undo.' }
+    if (live.printedAt)
+      return { ok: false, why: 'That is already printed on his slip. Sending him somewhere else now would leave him holding paper for a room that is not expecting him.' }
+    const other = live.sentOn.toVisitId ? await db.visits.get(live.sentOn.toVisitId) : undefined
+    if (other && !untouched(other))
+      return { ok: false, why: 'The other room has already started on this patient. Ask them to close their token instead.' }
+    if (other) await db.visits.delete(other.id)
+    await db.visits.update(visitId, { sentOn: undefined })
+    // back in the queue, and not "closed at" anything: closeVisit stamps an
+    // ending, and a token that is waiting again has none
+    if (live.status === 'referred') await db.visits.update(visitId, { status: 'waiting', closedAt: undefined, closeNote: undefined })
+    return { ok: true }
+  })
+}
+
+/**
+ * Has anybody done anything on this token since the referral raised it?
+ *
+ * Undo deletes the receiving room's token, so this is the whole guard between
+ * one tap and somebody else's work. Money taken, a reading, a finding, a test
+ * or an advice line, a medicine, a print, or any ending at all: each one means
+ * the token is no longer only a place in a queue. A fee still due, or waived
+ * at nothing, is how the referral itself wrote it and does not count.
+ */
+export function untouched(v: Visit): boolean {
+  if (v.status !== 'waiting' || v.printedAt) return false
+  if ((v.lines?.length ?? 0) > 0 || (v.tests?.length ?? 0) > 0 || (v.advice?.length ?? 0) > 0) return false
+  if (v.vitals && Object.keys(v.vitals).length > 0) return false
+  if (dxList(v).length > 0) return false
+  if (v.testsPaidAt) return false
+  if (v.fee && v.fee.state !== 'due' && v.fee.amount > 0) return false
+  return true
 }
 
 /* ------------------------------------------------------------- receiving */

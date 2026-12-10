@@ -1,5 +1,28 @@
-import { doseSdFor } from './data/forms'
-import type { RxLine, RxSnap } from './types'
+import { doseSdFor, DOSE_WORD } from './data/forms'
+import type { RxLine, RxSnap, Form } from './types'
+
+/**
+ * THE DOSE WORD THAT MAY PRINT, WHATEVER THE RECORD HAS STORED.
+ *
+ * `unitSd` is a string kept on the medicine and frozen onto the line, and it
+ * used to print as found. Every screen in this app writes it from the reviewed
+ * vocabulary in data/forms.ts, but a restored backup file is not written by a
+ * screen, and whatever it carries would have gone under the morning column in
+ * Sindhi with nobody having read it. So the stored word is honoured only when
+ * it is one of the reviewed dose words, and anything else gives way to the
+ * reviewed word for the medicine's own form. A form whose word is unread
+ * prints no Sindhi at all, as before.
+ *
+ * One function, because the slip's dose cells and the course total both print
+ * this word and must never print different ones.
+ */
+export function reviewedUnitSd(unitSd: string | undefined, form: Form): string {
+  const own = doseSdFor(form)
+  if (!own) return ''
+  if (!unitSd || unitSd === own) return own
+  const known = (Object.keys(DOSE_WORD) as Form[]).some(f => doseSdFor(f) === unitSd)
+  return known ? unitSd : own
+}
 
 /**
  * HOW MANY UNITS THE PRINTED COURSE COMES TO.
@@ -119,8 +142,9 @@ export function course(l: RxLine, snap?: RxSnap): { n: number; unit: string } {
  * "10 گوري" put the ten on the slip twice inside one box.
  *
  * The word is the one already frozen onto this line and already printed in the
- * dose columns, so nothing new reaches the paper. The fallback is used only for
- * a line saved before that field existed.
+ * dose columns, so nothing new reaches the paper. The fallback is used for a
+ * line saved before that field existed, and for a stored word that is not one
+ * of the reviewed ones: see reviewedUnitSd.
  */
 export const courseUnitSd = (l: RxLine, snap?: RxSnap): string => {
   const m = snap ?? l.snap
@@ -128,9 +152,7 @@ export const courseUnitSd = (l: RxLine, snap?: RxSnap): string => {
   // A volume needs no noun: "50 ml" is complete in every language on this page,
   // and it is what the box itself says.
   if (form === 'syr') return 'ml'
-  const sd = doseSdFor(form)
-  if (!sd) return ''
-  return m?.unitSd || sd
+  return reviewedUnitSd(m?.unitSd, form)
 }
 
 /**

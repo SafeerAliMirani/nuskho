@@ -42,7 +42,7 @@ import {
 } from '../doctors'
 import {
   db, uid, nextToken, nextPatientNum, findByCode, patientCode, parseCode, closeVisit,
-  daySummary, markRefunded, owedRefund, setFee, markTestsPaid,
+  daySummary, markRefunded, owedRefund, markTestsPaid, markFeePaid,
   correctPatient, findByPhone,
 } from '../db'
 import { chargesFor, chargeTotal } from '../testfees'
@@ -426,9 +426,15 @@ export default function Intake({ visits, read = true, onOpen, onChange }: {
    */
   async function saveVitals(v: Visit, nv: Record<string, string>) {
     await guard('queue', 'The reading was not saved', async () => {
-      await db.transaction('rw', db.visits, async () => {
+      const refused = await db.transaction('rw', db.visits, async (): Promise<string | void> => {
         const live = await db.visits.get(v.id)
         if (!live) return
+        // A PRINTED SLIP DOES NOT GAIN A READING. This row can be a minute old:
+        // the room may have printed since the desk last drew it, and a reading
+        // written now would appear on every reprint of a slip that never
+        // carried it. The live row is what decides, not the desk's copy.
+        if (live.printedAt)
+          return 'The reading was not saved, because this slip has already been printed. Tell the doctor the reading.'
         const merged: Record<string, string> = { ...(live.vitals ?? {}) }
         const before = v.vitals ?? {}
         for (const k of new Set([...Object.keys(nv), ...Object.keys(before)])) {
@@ -439,6 +445,7 @@ export default function Intake({ visits, read = true, onOpen, onChange }: {
         await db.visits.update(v.id, { vitals: merged })
       })
       onChange()
+      return refused
     })
   }
 
@@ -850,8 +857,17 @@ export default function Intake({ visits, read = true, onOpen, onChange }: {
                 filled with people who had in fact paid. */}
             {v.fee?.state === 'due' && v.fee.amount > 0 && (
               <button className="lnk qclose" onClick={() => guard('queue', 'The money was not marked as received', async () => {
-                await setFee(v.id, { ...v.fee!, state: 'paid', at: Date.now() })
+                // Only the state changes, and on the fee as it stands NOW: see
+                // markFeePaid. When that is not the amount this row was showing,
+                // the desk is told what was actually recorded.
+                const shown = v.fee!.amount
+                const fee = await markFeePaid(v.id)
                 onChange()
+                if (!fee) return 'That token is gone.'
+                if (fee.state !== 'paid')
+                  return 'Nothing was marked as received: this fee is no longer owed. It was changed in the room.'
+                if (fee.amount !== shown)
+                  return `Rs ${fee.amount} was recorded as received, not Rs ${shown}. The fee was changed in the room, so take Rs ${fee.amount}.`
               })}>Rs {v.fee.amount} received now</button>
             )}
 
