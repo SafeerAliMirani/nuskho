@@ -226,7 +226,10 @@ export default function Compose({ visitId, onDone, onBack }: {
   const [tooLong, setTooLong] = useState(false)
   useEffect(() => {
     let live = true
-    if (!visit?.lines.length) { setTooLong(false); return }
+    // The visit arrives a moment before the patient does. Measuring the slip
+    // in that moment read a name off nobody and took the whole room down,
+    // on any draft that already had a medicine on it.
+    if (!pt || !visit?.lines.length) { setTooLong(false); return }
     planSheets(slipData()).then(pl => { if (live) setTooLong(!!pl.cramped) })
       .catch(() => { if (live) setTooLong(false) })
     return () => { live = false }
